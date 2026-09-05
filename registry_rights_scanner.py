@@ -1,25 +1,11 @@
-r"""
-Registry-Rechte-Scanner
-========================================================================
+"""
+Registry-Rechte-Scanner – prüft DACLs eines Registry-Zweigs auf eine SID.
 
-Durchsucht einen Registry-Zweig rekursiv und zeigt an, wo eine bestimmte
-SID einen ACL-Eintrag hat. Registry-ACLs laufen über andere Win32-APIs
-als Datei-ACLs (RegOpenKeyEx + GetSecurityInfo statt GetFileSecurity),
-deshalb ein eigenes Skript statt einer Erweiterung von sid_rights_scanner.py.
+Reusable functions (:func:`describe_mask`, :func:`get_sid_display_name`,
+:func:`check_key_acl`, :func:`walk_registry`) are importable. Run as
+``__main__`` for the CLI wrapper.
 
-Benötigt: pip install pywin32
-
-Verwendung:
-  python registry_rights_scanner.py <SID> <HIVE> <SubKeyPfad> [--max-depth N]
-
-  HIVE ist einer von: HKCU, HKLM, HKCR, HKU
-
-Beispiele:
-  # Unsere AppContainer-SID im eigenen Storage-Zweig (sollte Full Control zeigen)
-  python registry_rights_scanner.py S-1-15-2-453366538-... HKCU "Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Storage"
-
-  # Well-known Capability-SID irgendwo in HKLM\Software suchen
-  python registry_rights_scanner.py S-1-15-3-1 HKLM "Software"
+Requires: ``pip install pywin32``
 """
 
 import argparse
@@ -29,7 +15,6 @@ import win32api
 import win32con
 import win32security
 
-
 HIVE_MAP = {
     "HKCU": win32con.HKEY_CURRENT_USER,
     "HKLM": win32con.HKEY_LOCAL_MACHINE,
@@ -38,14 +23,26 @@ HIVE_MAP = {
 }
 
 RIGHT_LABELS = [
-    (win32con.KEY_ALL_ACCESS,  "Full Control"),
-    (win32con.KEY_READ,        "Read"),
-    (win32con.KEY_WRITE,       "Write"),
-    (win32con.KEY_EXECUTE,     "Execute"),
+    (win32con.KEY_ALL_ACCESS, "Full Control"),
+    (win32con.KEY_READ,       "Read"),
+    (win32con.KEY_WRITE,      "Write"),
+    (win32con.KEY_EXECUTE,    "Execute"),
 ]
 
 
 def describe_mask(mask: int) -> str:
+    """Convert a numeric registry access mask to a human-readable string.
+
+    Parameters
+    ----------
+    mask : int
+        Registry access mask (e.g. from an ACE).
+
+    Returns
+    -------
+    str
+        ``"Full Control"``, a comma-separated list of rights, or a hex fallback.
+    """
     if mask & win32con.KEY_ALL_ACCESS == win32con.KEY_ALL_ACCESS:
         return "Full Control"
     found = []
@@ -60,6 +57,18 @@ def describe_mask(mask: int) -> str:
 
 
 def get_sid_display_name(sid) -> str:
+    """Resolve a SID object to ``DOMAIN\\Name`` or fall back to the SID string.
+
+    Parameters
+    ----------
+    sid : PySID
+        A pywin32 SID object.
+
+    Returns
+    -------
+    str
+        Display name or the SID string.
+    """
     try:
         name, domain, _ = win32security.LookupAccountSid(None, sid)
         return f"{domain}\\{name}"
@@ -68,7 +77,23 @@ def get_sid_display_name(sid) -> str:
 
 
 def check_key_acl(hive, subkey_path: str, target_sid) -> list[str]:
-    """Öffnet einen Registry-Schlüssel und prüft dessen DACL auf target_sid."""
+    """Open a registry key and inspect its DACL for *target_sid*.
+
+    Parameters
+    ----------
+    hive : int
+        Registry hive handle (e.g. ``win32con.HKEY_CURRENT_USER``).
+    subkey_path : str
+        Relative subkey path inside *hive*.
+    target_sid : PySID
+        The SID to look for.
+
+    Returns
+    -------
+    list[str]
+        Human-readable ACE descriptions (empty if no match).
+        Each entry looks like ``"ERLAUBT: Read"``.
+    """
     results = []
     handle = None
     try:
@@ -94,21 +119,43 @@ def check_key_acl(hive, subkey_path: str, target_sid) -> list[str]:
                 else f"Typ {ace_type}"
             )
             results.append(f"{ace_type_label}: {describe_mask(mask)}")
-
     except Exception:
-        pass  # kein Zugriff auf Security-Infos, Schlüssel existiert nicht, o.ä.
+        pass
     finally:
         if handle is not None:
             try:
                 win32api.RegCloseKey(handle)
             except Exception:
                 pass
-
     return results
 
 
-def walk_registry(hive, root_path: str, target_sid, max_depth, hive_label: str,
-                   scanned_counter: list, hit_counter: list, depth: int = 0):
+def walk_registry(hive, root_path: str, target_sid, max_depth: int | None,
+                  hive_label: str, scanned_counter: list, hit_counter: list,
+                  depth: int = 0):
+    """Recursively walk a registry subtree and report DACL entries for *target_sid*.
+
+    Uses list references for counters (mutable across recursive calls).
+
+    Parameters
+    ----------
+    hive : int
+        Registry hive handle.
+    root_path : str
+        Starting subkey path.
+    target_sid : PySID
+        The SID to search for.
+    max_depth : int | None
+        Maximum recursion depth (``None`` = unlimited).
+    hive_label : str
+        Human-readable hive name (e.g. ``"HKCU"``) for display.
+    scanned_counter : list[int]
+        Mutable counter ``[count]`` incremented per key checked.
+    hit_counter : list[int]
+        Mutable counter ``[count]`` incremented per key with a match.
+    depth : int
+        Current recursion depth (used internally, default 0).
+    """
     if max_depth is not None and depth > max_depth:
         return
 
@@ -122,11 +169,10 @@ def walk_registry(hive, root_path: str, target_sid, max_depth, hive_label: str,
         for h in hits:
             print(f"    -> {h}")
 
-    # Unterschlüssel enumerieren, um weiter abzusteigen
     try:
         handle = win32api.RegOpenKeyEx(hive, root_path, 0, win32con.KEY_READ)
     except Exception:
-        return  # kein Lesezugriff -> können nicht tiefer absteigen
+        return
 
     try:
         index = 0
@@ -153,8 +199,7 @@ def main():
     parser.add_argument("hive", choices=list(HIVE_MAP.keys()), help="Registry-Hive")
     parser.add_argument("subkey", help=r'Unterschlüssel-Pfad, z.B. "Software\Microsoft"')
     parser.add_argument("--max-depth", type=int, default=6,
-                         help="Maximale Rekursionstiefe (Standard: 6, um Endlos-Scans zu vermeiden)")
-
+                       help="Maximale Rekursionstiefe (Standard: 6)")
     args = parser.parse_args()
 
     hive = HIVE_MAP[args.hive]
@@ -168,7 +213,6 @@ def main():
 
     scanned = [0]
     hits = [0]
-
     walk_registry(hive, args.subkey, target_sid, args.max_depth, args.hive, scanned, hits)
 
     print(f"\nFertig. {scanned[0]} Schlüssel geprüft, {hits[0]} mit Eintrag für diese SID.")

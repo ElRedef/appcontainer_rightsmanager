@@ -1,19 +1,11 @@
-r"""
-SID-Rechte-Scanner
-========================================================================
+"""
+SID-Rechte-Scanner – prüft DACLs eines Verzeichnisbaums auf eine SID.
 
-Durchsucht einen Verzeichnisbaum und zeigt für JEDE gefundene Datei/jeden
-Ordner an, ob eine bestimmte SID dort einen ACL-Eintrag hat - und wenn ja,
-mit welchen Rechten. Praktisch ein Mini-'accesschk -s -w <SID> <Pfad>' in
-reinem Python, falls Sysinternals nicht verfügbar ist.
+Reusable functions (:func:`describe_mask`, :func:`get_sid_display_name`,
+:func:`check_path`, :func:`scan`) are importable. Run as ``__main__`` for
+the CLI wrapper.
 
-Benötigt: pip install pywin32
-
-Verwendung:
-  python sid_rights_scanner.py <SID> <Startpfad> [--max-depth N] [--only-access]
-
-Beispiel (unsere AppContainer-SID aus Schritt 2/7):
-  python sid_rights_scanner.py S-1-15-2-453366538-4276795938-2455597752-1293278617-4087531278-963919393-2475950040 C:\AppContainerTest
+Requires: ``pip install pywin32``
 """
 
 import argparse
@@ -23,41 +15,57 @@ import sys
 import win32security
 import ntsecuritycon as con
 
-
-# Bekannte Zugriffsrechte-Bits, die wir lesbar machen wollen.
-# (Nicht vollständig - deckt aber die gängigsten Fälle ab.)
 RIGHT_LABELS = [
-    (con.FILE_ALL_ACCESS,           "Full Control"),
-    (con.FILE_GENERIC_READ,         "Read"),
-    (con.FILE_GENERIC_WRITE,        "Write"),
-    (con.FILE_GENERIC_EXECUTE,      "Execute"),
-    (con.DELETE,                    "Delete"),
-    (con.FILE_READ_DATA,            "ReadData"),
-    (con.FILE_WRITE_DATA,           "WriteData"),
-    (con.FILE_APPEND_DATA,          "AppendData"),
+    (con.FILE_ALL_ACCESS,      "Full Control"),
+    (con.FILE_GENERIC_READ,    "Read"),
+    (con.FILE_GENERIC_WRITE,   "Write"),
+    (con.FILE_GENERIC_EXECUTE, "Execute"),
+    (con.DELETE,               "Delete"),
+    (con.FILE_READ_DATA,       "ReadData"),
+    (con.FILE_WRITE_DATA,      "WriteData"),
+    (con.FILE_APPEND_DATA,     "AppendData"),
 ]
 
 
 def describe_mask(mask: int) -> str:
-    """Wandelt eine numerische Zugriffsmaske in eine lesbare Liste von Rechten um."""
+    """Convert a numeric access mask to a human-readable rights string.
+
+    Parameters
+    ----------
+    mask : int
+        File access mask (e.g. from an ACE).
+
+    Returns
+    -------
+    str
+        ``"Full Control"``, a comma-separated list of rights, or a hex fallback.
+    """
     if mask & con.FILE_ALL_ACCESS == con.FILE_ALL_ACCESS:
         return "Full Control"
-
     found = []
     for bit, label in RIGHT_LABELS:
         if bit == con.FILE_ALL_ACCESS:
             continue
         if mask & bit == bit:
             found.append(label)
-
     if not found:
         return f"(unbekannte Maske: 0x{mask:08X})"
     return ", ".join(found)
 
 
 def get_sid_display_name(sid) -> str:
-    """Versucht, die SID in Domäne\\Name aufzulösen. Klappt nicht für generierte
-    AppContainer-Profil-SIDs, dann geben wir einfach die SID-Zeichenkette zurück."""
+    """Resolve a SID object to ``DOMAIN\\Name`` or fall back to the SID string.
+
+    Parameters
+    ----------
+    sid : PySID
+        A pywin32 SID object.
+
+    Returns
+    -------
+    str
+        Display name (e.g. ``BUILTIN\\Administrators``) or the SID string.
+    """
     try:
         name, domain, _ = win32security.LookupAccountSid(None, sid)
         return f"{domain}\\{name}"
@@ -66,8 +74,21 @@ def get_sid_display_name(sid) -> str:
 
 
 def check_path(path: str, target_sid) -> list[str]:
-    """Prüft die DACL eines einzelnen Pfads auf Einträge für target_sid.
-    Gibt eine Liste lesbarer Beschreibungen zurück (leer, wenn kein Treffer)."""
+    """Check a single file/directory DACL for entries matching *target_sid*.
+
+    Parameters
+    ----------
+    path : str
+        File or directory path.
+    target_sid : PySID
+        The SID to look for.
+
+    Returns
+    -------
+    list[str]
+        Human-readable ACE descriptions (empty if no match).
+        Each entry looks like ``"ERLAUBT: Read, Write"``.
+    """
     results = []
     try:
         sd = win32security.GetFileSecurity(
@@ -79,26 +100,35 @@ def check_path(path: str, target_sid) -> list[str]:
 
         for i in range(dacl.GetAceCount()):
             ace = dacl.GetAce(i)
-            # ace = ((ace_type, ace_flags), mask, sid)
-            (ace_type, ace_flags), mask, sid = ace
-
+            (ace_type, _ace_flags), mask, sid = ace
             if sid != target_sid:
                 continue
 
-            ace_type_label = "ERLAUBT" if ace_type == win32security.ACCESS_ALLOWED_ACE_TYPE else \
-                              "VERWEIGERT" if ace_type == win32security.ACCESS_DENIED_ACE_TYPE else \
-                              f"Typ {ace_type}"
-
+            ace_type_label = (
+                "ERLAUBT" if ace_type == win32security.ACCESS_ALLOWED_ACE_TYPE
+                else "VERWEIGERT" if ace_type == win32security.ACCESS_DENIED_ACE_TYPE
+                else f"Typ {ace_type}"
+            )
             results.append(f"{ace_type_label}: {describe_mask(mask)}")
-
     except Exception:
-        # Zugriff auf Security-Infos selbst verweigert, o.ä. -> einfach überspringen
         pass
-
     return results
 
 
-def scan(root: str, sid_string: str, max_depth: int | None, only_hits: bool):
+def scan(root: str, sid_string: str, max_depth: int | None = None, only_hits: bool = True):
+    """Recursively walk *root* and report DACL entries for *sid_string*.
+
+    Parameters
+    ----------
+    root : str
+        Starting directory.
+    sid_string : str
+        SID in ``S-1-...`` form.
+    max_depth : int | None
+        Maximum subdirectory depth (``None`` = unlimited).
+    only_hits : bool
+        If ``True`` (default), only paths that have a matching ACE are printed.
+    """
     target_sid = win32security.ConvertStringSidToSid(sid_string)
     display_name = get_sid_display_name(target_sid)
 
@@ -113,10 +143,9 @@ def scan(root: str, sid_string: str, max_depth: int | None, only_hits: bool):
     for current_root, dirs, files in os.walk(root, onerror=lambda e: None):
         depth = current_root.count(os.sep) - root_depth
         if max_depth is not None and depth > max_depth:
-            dirs[:] = []  # nicht tiefer absteigen
+            dirs[:] = []
             continue
 
-        # Ordner selbst prüfen
         entries = [current_root] + [os.path.join(current_root, f) for f in files]
 
         for entry in entries:
@@ -127,8 +156,6 @@ def scan(root: str, sid_string: str, max_depth: int | None, only_hits: bool):
                 print(f"[TREFFER] {entry}")
                 for h in hits:
                     print(f"    -> {h}")
-            elif not only_hits:
-                pass  # bei Bedarf hier print("kein Eintrag") aktivieren
 
     print(f"\nFertig. {scanned_count} Objekte geprüft, {hit_count} mit Eintrag für diese SID.")
 
@@ -139,8 +166,7 @@ def main():
     parser.add_argument("path", help="Startordner für die rekursive Suche")
     parser.add_argument("--max-depth", type=int, default=None, help="Maximale Rekursionstiefe")
     parser.add_argument("--only-hits", action="store_true", default=True,
-                         help="Nur Treffer anzeigen (Standard, da sonst sehr viel Output)")
-
+                       help="Nur Treffer anzeigen (Standard, da sonst sehr viel Output)")
     args = parser.parse_args()
 
     if not os.path.isdir(args.path):

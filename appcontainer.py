@@ -152,6 +152,8 @@ kernel32.CreateProcessW.argtypes = [
 ]
 kernel32.CreateProcessW.restype = wintypes.BOOL
 
+kernel32.DeleteProcThreadAttributeList.argtypes = [c_void_p]
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -160,8 +162,6 @@ SE_FILE_OBJECT = 1
 DACL_SECURITY_INFORMATION = 0x00000004
 ACCESS_ALLOWED_ACE_TYPE = 0
 ACCESS_DENIED_ACE_TYPE = 1
-FILE_GENERIC_READ = 0x00120089
-FILE_GENERIC_WRITE = 0x00120116
 
 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
@@ -257,6 +257,25 @@ class AppContainer:
         return sid_string
 
     @staticmethod
+    def delete_profile(profile_name: str) -> None:
+        """Delete an AppContainer profile and its associated private storage.
+
+        Parameters
+        ----------
+        profile_name : str
+            Name of the profile to delete.
+
+        Raises
+        ------
+        RuntimeError
+            If the profile does not exist or deletion otherwise fails.
+        """
+        try:
+            userenv.DeleteAppContainerProfile(profile_name)
+        except OSError as e:
+            raise RuntimeError(f"Failed to delete profile '{profile_name}': {e}") from e
+
+    @staticmethod
     def enumerate_appcontainer_profiles() -> List[Tuple[str, str]]:
         """Enumerate registered profiles from the registry.
 
@@ -338,6 +357,7 @@ class AppContainer:
         pid = process_info.dwProcessId
         kernel32.CloseHandle(process_info.hProcess)
         kernel32.CloseHandle(process_info.hThread)
+        kernel32.DeleteProcThreadAttributeList(attr_list)
         return pid
 
     @staticmethod
@@ -569,8 +589,13 @@ class AppContainer:
                 header = cast(ace_ptr.value, POINTER(ACE_HEADER))[0]
                 if header.AceType != ACCESS_ALLOWED_ACE_TYPE:
                     continue
-                ace_body = cast(ace_ptr.value, POINTER(ACCESS_ALLOWED_ACE))[0]
-                ace_sid = c_void_p(cast(byref(ace_body.SidStart), c_void_p).value)
+                # SidStart ist nur ein Platzhalter fuer den Beginn der SID-Bytes,
+                # die direkt im Speicher hinter dem Feld folgen (Win32-ACE-Layout-Trick).
+                # WICHTIG: ace_body.SidStart als DWORD gelesen ist ein reiner Python-int,
+                # kein ctypes-Objekt - byref() darauf schlaegt fehl ("not an int").
+                # Stattdessen die Adresse ueber den bekannten Feld-Offset berechnen.
+                sid_offset = ACCESS_ALLOWED_ACE.SidStart.offset
+                ace_sid = c_void_p(ace_ptr.value + sid_offset)
                 if advapi32.EqualSid(ace_sid, target_sid):
                     found = True
                     break
@@ -583,14 +608,25 @@ class AppContainer:
 
     @staticmethod
     def _resolve_profile_sid(profile_name: str) -> str:
-        """Resolve a profile name to its SID string using the Win32 API."""
+        """Resolve a profile name to its SID string using the Win32 API.
+
+        Raises
+        ------
+        RuntimeError
+            If the profile does not exist. Note: since
+            ``DeriveAppContainerSidFromAppContainerName`` has ``restype=HRESULT``,
+            ctypes raises ``OSError`` automatically on failure *before* any
+            Python-level return-value check could run - so we must catch
+            that exception rather than compare a return value.
+        """
         sid_ptr = c_void_p()
-        hr = userenv.DeriveAppContainerSidFromAppContainerName(profile_name, byref(sid_ptr))
-        if hr != 0:
+        try:
+            userenv.DeriveAppContainerSidFromAppContainerName(profile_name, byref(sid_ptr))
+        except OSError as e:
             raise RuntimeError(
-                f"Profile '{profile_name}' not found (HRESULT {hr}). "
+                f"Profile '{profile_name}' not found ({e}). "
                 "Create it first with create_or_get_profile()."
-            )
+            ) from e
         sid_string = AppContainer.sid_to_string(sid_ptr)
         advapi32.FreeSid(sid_ptr)
         return sid_string
@@ -614,7 +650,7 @@ class AppContainer:
         """
         sid = AppContainer._resolve_profile_sid(profile_name)
         result = subprocess.run(
-            ["CheckNetIsolation.exe", "LoopbackExempt", "-a", "-p", sid],
+            ["CheckNetIsolation.exe", "LoopbackExempt", "-a", f"-p={sid}"],
             capture_output=True, text=True,
         )
         if result.returncode != 0:
@@ -636,7 +672,7 @@ class AppContainer:
         """
         sid = AppContainer._resolve_profile_sid(profile_name)
         result = subprocess.run(
-            ["CheckNetIsolation.exe", "LoopbackExempt", "-d", "-p", sid],
+            ["CheckNetIsolation.exe", "LoopbackExempt", "-d", f"-p={sid}"],
             capture_output=True, text=True,
         )
         if result.returncode != 0:
