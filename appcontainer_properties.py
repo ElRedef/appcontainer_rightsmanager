@@ -6,7 +6,7 @@ import string
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
     QTabWidget, QWidget, QListWidget, QListWidgetItem,
-    QPushButton, QFileDialog, QLabel,
+    QPushButton, QFileDialog, QLabel, QProgressBar,
     QStyle, QStyleFactory, QMessageBox, QAbstractItemView,
     QComboBox, QTableWidget, QTableWidgetItem, QHeaderView,
 )
@@ -235,6 +235,13 @@ class AppContainerPropertiesDialog(QDialog):
         self._scan_btn.setFixedWidth(70)
         bottom_row.addWidget(self._scan_btn)
 
+        self._scan_progress = QProgressBar()
+        self._scan_progress.setRange(0, 0)
+        self._scan_progress.setFixedWidth(100)
+        self._scan_progress.setTextVisible(False)
+        self._scan_progress.hide()
+        bottom_row.addWidget(self._scan_progress)
+
         layout.addLayout(bottom_row)
 
         self.tabs.addTab(self._fs_tab, "File System")
@@ -262,12 +269,11 @@ class AppContainerPropertiesDialog(QDialog):
             self._worker.requestInterruption()
             self._worker.wait()
 
-        if drive in self._scan_cache:
-            self._display_cached_results(drive)
-            return
+        self._scan_cache.pop(drive, None)
 
         self._scan_btn.setEnabled(False)
         self._scan_btn.setText("Scanning\u2026")
+        self._scan_progress.show()
         self._scan_status.setText("Scanned 0 items, 0 hits")
         self._result_table.setRowCount(0)
 
@@ -292,6 +298,7 @@ class AppContainerPropertiesDialog(QDialog):
     def _on_scan_done(self, scanned, hits):
         self._scan_btn.setEnabled(True)
         self._scan_btn.setText("Scan")
+        self._scan_progress.hide()
         self._scan_status.setText(f"Scanned {scanned} items, {hits} hit(s)")
         self._scan_cache[self._drive_combo.currentData()] = True
 

@@ -8,7 +8,9 @@ network-isolation exemptions. No pywin32 dependency - pure ctypes.
 """
 
 import ctypes
+import os
 import subprocess
+import time
 import winreg
 from ctypes import wintypes, byref, POINTER, c_void_p, c_wchar_p, HRESULT, Structure, cast
 from typing import List, Tuple
@@ -187,6 +189,18 @@ kernel32.WaitForSingleObject.restype = wintypes.DWORD
 kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, POINTER(wintypes.DWORD)]
 kernel32.GetExitCodeProcess.restype = wintypes.BOOL
 
+kernel32.PeekNamedPipe.argtypes = [
+    wintypes.HANDLE, c_void_p, wintypes.DWORD,
+    POINTER(wintypes.DWORD), POINTER(wintypes.DWORD), POINTER(wintypes.DWORD),
+]
+kernel32.PeekNamedPipe.restype = wintypes.BOOL
+
+kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+kernel32.TerminateProcess.restype = wintypes.BOOL
+
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -199,6 +213,7 @@ ACCESS_DENIED_ACE_TYPE = 1
 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 CREATE_NEW_CONSOLE = 0x00000010
+CREATE_UNICODE_ENVIRONMENT = 0x00000400
 SE_GROUP_ENABLED = 0x00000004
 
 HRESULT_ALREADY_EXISTS = -2147024713
@@ -206,6 +221,8 @@ HRESULT_ALREADY_EXISTS = -2147024713
 STARTF_USESTDHANDLES = 0x00000100
 HANDLE_FLAG_INHERIT = 0x00000001
 INFINITE = 0xFFFFFFFF
+WAIT_OBJECT_0 = 0x00000000
+WAIT_TIMEOUT = 0x00000102
 
 _MAPPINGS_KEY = (
     r"Software\Classes\Local Settings\Software\Microsoft"
@@ -220,6 +237,19 @@ CAPABILITY_PICTURES_LIBRARY = "S-1-15-3-4"
 CAPABILITY_VIDEOS_LIBRARY = "S-1-15-3-5"
 CAPABILITY_MUSIC_LIBRARY = "S-1-15-3-6"
 CAPABILITY_DOCUMENTS_LIBRARY = "S-1-15-3-7"
+
+
+class AppContainerTimeout(TimeoutError):
+    """Raised when a launched process exceeds ``timeout_ms`` and is terminated.
+
+    ``output`` holds whatever was captured before termination (an empty
+    string when the process was launched without ``capture_output=True``).
+    """
+
+    def __init__(self, timeout_ms: int, output: str = "") -> None:
+        super().__init__(f"process exceeded timeout of {timeout_ms} ms")
+        self.timeout_ms = timeout_ms
+        self.output = output
 
 
 class AppContainer:
@@ -392,11 +422,73 @@ class AppContainer:
         return attr_list
 
     @staticmethod
+    def _drain_pipe(read_handle, buf) -> bytes:
+        """Read every byte currently buffered in the pipe without blocking."""
+        out = b""
+        n_avail = wintypes.DWORD(0)
+        n_read = wintypes.DWORD(0)
+        while (kernel32.PeekNamedPipe(read_handle, None, 0, None, byref(n_avail), None)
+               and n_avail.value):
+            to_read = min(n_avail.value, ctypes.sizeof(buf))
+            if not (kernel32.ReadFile(read_handle, buf, to_read, byref(n_read), None)
+                    and n_read.value):
+                break
+            out += buf.raw[:n_read.value]
+        return out
+
+    @staticmethod
+    def _pump_output(read_handle, process_handle, timeout_ms):
+        """Drain *read_handle* until *process_handle* exits or the timeout
+        elapses. On timeout the process is terminated.
+
+        A plain blocking ``ReadFile`` loop cannot honour a timeout: a hung
+        child that keeps its stdout handle open never lets the read see EOF.
+        So we poll ``PeekNamedPipe`` + a zero-wait on the process instead.
+
+        Returns
+        -------
+        Tuple[bytes, bool]
+            ``(captured_bytes, timed_out)``.
+        """
+        deadline = None if timeout_ms is None else time.monotonic() + timeout_ms / 1000.0
+        buf = ctypes.create_string_buffer(65536)
+        out = b""
+
+        while True:
+            chunk = AppContainer._drain_pipe(read_handle, buf)
+            out += chunk
+
+            if kernel32.WaitForSingleObject(process_handle, 0) == WAIT_OBJECT_0:
+                out += AppContainer._drain_pipe(read_handle, buf)
+                return out, False
+
+            if deadline is not None and time.monotonic() >= deadline:
+                kernel32.TerminateProcess(process_handle, 1)
+                kernel32.WaitForSingleObject(process_handle, INFINITE)
+                out += AppContainer._drain_pipe(read_handle, buf)
+                return out, True
+
+            if not chunk:
+                time.sleep(0.01)
+
+    @staticmethod
     def _start_process(
         command_line: str, working_dir: str, attr_list: c_void_p,
         capture_output: bool = False, timeout_ms: int = None,
+        extra_env: dict = None,
     ):
         """Create a process with the given attribute list.
+
+        Parameters
+        ----------
+        timeout_ms : int, optional
+            Wall-clock limit. When exceeded the child is terminated and
+            :class:`AppContainerTimeout` is raised. Honoured both with and
+            without ``capture_output``. ``None`` waits indefinitely.
+        extra_env : dict, optional
+            Environment variables to add/override on top of the current
+            process environment for the child. ``None`` inherits the parent
+            environment unchanged.
 
         Returns
         -------
@@ -404,6 +496,11 @@ class AppContainer:
             PID, if capture_output=False.
         Tuple[int, int, str]
             (pid, exit_code, output), if capture_output=True.
+
+        Raises
+        ------
+        AppContainerTimeout
+            If the process exceeds ``timeout_ms``.
         """
         startup_info = STARTUPINFOEXW()
         startup_info.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
@@ -432,6 +529,15 @@ class AppContainer:
         else:
             creation_flags |= CREATE_NEW_CONSOLE
 
+        env_ptr = None
+        env_buf = None  # keep the buffer alive until after CreateProcessW
+        if extra_env:
+            merged = {**os.environ, **extra_env}
+            block = "".join(f"{k}={v}\0" for k, v in merged.items()) + "\0"
+            env_buf = ctypes.create_unicode_buffer(block)
+            env_ptr = ctypes.cast(env_buf, c_void_p)
+            creation_flags |= CREATE_UNICODE_ENVIRONMENT
+
         process_info = PROCESS_INFORMATION()
         cmdline_buf = ctypes.create_unicode_buffer(command_line)
         base = ctypes.cast(byref(startup_info), POINTER(STARTUPINFOW))
@@ -440,7 +546,7 @@ class AppContainer:
             None, cmdline_buf, None, None,
             capture_output,  # bInheritHandles: needed so the pipe is inherited
             creation_flags,
-            None, working_dir,
+            env_ptr, working_dir,
             base, byref(process_info),
         )
 
@@ -455,16 +561,19 @@ class AppContainer:
             raise ctypes.WinError(ctypes.get_last_error())
 
         output_bytes = b""
-        if capture_output:
-            buf = ctypes.create_string_buffer(4096)
-            bytes_read = wintypes.DWORD(0)
-            while kernel32.ReadFile(read_handle, buf, 4096, byref(bytes_read), None) and bytes_read.value > 0:
-                output_bytes += buf.raw[:bytes_read.value]
-            kernel32.CloseHandle(read_handle)
+        timed_out = False
 
-        kernel32.WaitForSingleObject(
-            process_info.hProcess, timeout_ms if timeout_ms is not None else INFINITE
-        )
+        if capture_output:
+            output_bytes, timed_out = AppContainer._pump_output(
+                read_handle, process_info.hProcess, timeout_ms
+            )
+            kernel32.CloseHandle(read_handle)
+        else:
+            wait_ms = INFINITE if timeout_ms is None else timeout_ms
+            if kernel32.WaitForSingleObject(process_info.hProcess, wait_ms) == WAIT_TIMEOUT:
+                kernel32.TerminateProcess(process_info.hProcess, 1)
+                kernel32.WaitForSingleObject(process_info.hProcess, INFINITE)
+                timed_out = True
 
         exit_code = wintypes.DWORD(0)
         kernel32.GetExitCodeProcess(process_info.hProcess, byref(exit_code))
@@ -473,6 +582,12 @@ class AppContainer:
         kernel32.CloseHandle(process_info.hProcess)
         kernel32.CloseHandle(process_info.hThread)
         kernel32.DeleteProcThreadAttributeList(attr_list)
+
+        if timed_out:
+            raise AppContainerTimeout(
+                timeout_ms,
+                output_bytes.decode("utf-8", errors="replace") if capture_output else "",
+            )
 
         if capture_output:
             return pid, exit_code.value, output_bytes.decode("utf-8", errors="replace")
@@ -484,6 +599,7 @@ class AppContainer:
         working_dir: str = r"C:\Windows\System32",
         capture_output: bool = False,
         timeout_ms: int = None,
+        extra_env: dict = None,
     ):
         """Launch a process inside the AppContainer *without* capabilities.
 
@@ -504,7 +620,12 @@ class AppContainer:
             are captured via an anonymous pipe and this call blocks until the
             process exits.
         timeout_ms : int, optional
-            Only used when capture_output=True. None means wait indefinitely.
+            Wall-clock limit; on expiry the child is terminated and
+            :class:`AppContainerTimeout` is raised. None means wait
+            indefinitely.
+        extra_env : dict, optional
+            Environment variables to add/override for the child on top of the
+            current process environment.
 
         Returns
         -------
@@ -512,6 +633,11 @@ class AppContainer:
             PID of the created process, if capture_output=False.
         Tuple[int, int, str]
             ``(pid, exit_code, output)``, if capture_output=True.
+
+        Raises
+        ------
+        AppContainerTimeout
+            If the process exceeds ``timeout_ms``.
         """
         sid_ptr = c_void_p()
         userenv.DeriveAppContainerSidFromAppContainerName(profile_name, byref(sid_ptr))
@@ -524,7 +650,7 @@ class AppContainer:
 
         attr_list = AppContainer._build_attribute_list(sec_cap)
         result = AppContainer._start_process(
-            command_line, working_dir, attr_list, capture_output, timeout_ms
+            command_line, working_dir, attr_list, capture_output, timeout_ms, extra_env
         )
 
         advapi32.FreeSid(sid_ptr)
@@ -538,6 +664,7 @@ class AppContainer:
         working_dir: str = r"C:\Windows\System32",
         capture_output: bool = False,
         timeout_ms: int = None,
+        extra_env: dict = None,
     ):
         """Launch a process inside the AppContainer with well-known capability SIDs.
 
@@ -587,7 +714,7 @@ class AppContainer:
 
         attr_list = AppContainer._build_attribute_list(sec_cap)
         result = AppContainer._start_process(
-            command_line, working_dir, attr_list, capture_output, timeout_ms
+            command_line, working_dir, attr_list, capture_output, timeout_ms, extra_env
         )
 
         advapi32.FreeSid(container_sid)
