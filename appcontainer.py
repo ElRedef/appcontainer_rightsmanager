@@ -1,4 +1,11 @@
-"""Static utility class for AppContainer profile, process launch, and ACL management."""
+"""Static utility class for AppContainer profile, process launch, ACL,
+and network-isolation management on Windows 8+.
+
+General-purpose module intended to be reused across different projects -
+covers profile lifecycle, process launch (with/without capabilities and
+optional output capturing), file-system ACL management, and loopback
+network-isolation exemptions. No pywin32 dependency - pure ctypes.
+"""
 
 import ctypes
 import subprocess
@@ -89,6 +96,14 @@ class PROCESS_INFORMATION(Structure):
     ]
 
 
+class SECURITY_ATTRIBUTES(Structure):
+    _fields_ = [
+        ("nLength", wintypes.DWORD),
+        ("lpSecurityDescriptor", c_void_p),
+        ("bInheritHandle", wintypes.BOOL),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Win32 DLL bindings
 # ---------------------------------------------------------------------------
@@ -154,6 +169,24 @@ kernel32.CreateProcessW.restype = wintypes.BOOL
 
 kernel32.DeleteProcThreadAttributeList.argtypes = [c_void_p]
 
+kernel32.CreatePipe.argtypes = [
+    POINTER(wintypes.HANDLE), POINTER(wintypes.HANDLE),
+    POINTER(SECURITY_ATTRIBUTES), wintypes.DWORD,
+]
+kernel32.CreatePipe.restype = wintypes.BOOL
+
+kernel32.SetHandleInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
+kernel32.SetHandleInformation.restype = wintypes.BOOL
+
+kernel32.ReadFile.argtypes = [wintypes.HANDLE, c_void_p, wintypes.DWORD, POINTER(wintypes.DWORD), c_void_p]
+kernel32.ReadFile.restype = wintypes.BOOL
+
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+
+kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, POINTER(wintypes.DWORD)]
+kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -170,41 +203,49 @@ SE_GROUP_ENABLED = 0x00000004
 
 HRESULT_ALREADY_EXISTS = -2147024713
 
+STARTF_USESTDHANDLES = 0x00000100
+HANDLE_FLAG_INHERIT = 0x00000001
+INFINITE = 0xFFFFFFFF
+
 _MAPPINGS_KEY = (
     r"Software\Classes\Local Settings\Software\Microsoft"
     r"\Windows\CurrentVersion\AppContainer\Mappings"
 )
 
+# Well-known capability SIDs, for convenience
+CAPABILITY_INTERNET_CLIENT = "S-1-15-3-1"
+CAPABILITY_INTERNET_CLIENT_SERVER = "S-1-15-3-2"
+CAPABILITY_PRIVATE_NETWORK_CLIENT_SERVER = "S-1-15-3-3"
+CAPABILITY_PICTURES_LIBRARY = "S-1-15-3-4"
+CAPABILITY_VIDEOS_LIBRARY = "S-1-15-3-5"
+CAPABILITY_MUSIC_LIBRARY = "S-1-15-3-6"
+CAPABILITY_DOCUMENTS_LIBRARY = "S-1-15-3-7"
+
 
 class AppContainer:
     """Static facade for AppContainer operations on Windows 8+.
 
-    All methods are stateless — no instance required.
+    All methods are stateless — no instance required. Designed to be
+    imported and reused as-is across different projects.
 
     Typical usage::
 
         sid = AppContainer.create_or_get_profile("MyApp", "My App", "desc")
-        pid = AppContainer.launch_in_appcontainer("MyApp", "notepad.exe")
         AppContainer.add_acl(r"C:\\shared", sid, "M")
+        pid = AppContainer.launch_in_appcontainer("MyApp", "notepad.exe")
+
+        # With network access and captured output:
+        pid, exit_code, output = AppContainer.launch_in_appcontainer_with_capability(
+            "MyApp", command_line, [AppContainer_module.CAPABILITY_INTERNET_CLIENT],
+            capture_output=True,
+        )
     """
 
     # -- Raw SID helpers ------------------------------------------------
 
     @staticmethod
     def sid_to_string(sid_ptr: c_void_p) -> str:
-        """Convert a raw PSID pointer to the S-1-15-... string form.
-
-        Parameters
-        ----------
-        sid_ptr : c_void_p
-            Pointer to a binary SID structure as returned by
-            ``CreateAppContainerProfile`` or ``DeriveAppContainerSidFromAppContainerName``.
-
-        Returns
-        -------
-        str
-            The SID in human-readable form (e.g. ``S-1-15-2-360798454-2369002353-3679813679-2473599296``).
-        """
+        """Convert a raw PSID pointer to the S-1-15-... string form."""
         str_sid = c_wchar_p()
         if not advapi32.ConvertSidToStringSidW(sid_ptr, byref(str_sid)):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -217,8 +258,29 @@ class AppContainer:
         """Convert a SID string to a PSID pointer (caller must FreeSid)."""
         sid_ptr = c_void_p()
         if not advapi32.ConvertStringSidToSidW(sid_string, byref(sid_ptr)):
-            raise ctypes.WinError()
+            raise ctypes.WinError(ctypes.get_last_error())
         return sid_ptr
+
+    @staticmethod
+    def _resolve_profile_sid(profile_name: str) -> str:
+        """Resolve a profile name to its SID string using the Win32 API.
+
+        Raises
+        ------
+        RuntimeError
+            If the profile does not exist.
+        """
+        sid_ptr = c_void_p()
+        try:
+            userenv.DeriveAppContainerSidFromAppContainerName(profile_name, byref(sid_ptr))
+        except OSError as e:
+            raise RuntimeError(
+                f"Profile '{profile_name}' not found ({e}). "
+                "Create it first with create_or_get_profile()."
+            ) from e
+        sid_string = AppContainer.sid_to_string(sid_ptr)
+        advapi32.FreeSid(sid_ptr)
+        return sid_string
 
     # -- Profile management ---------------------------------------------
 
@@ -229,13 +291,13 @@ class AppContainer:
         Parameters
         ----------
         profile_name : str
-            Unique internal name (e.g. ``"MeinLernContainer"``).
-            Used as the primary key — if a profile with this name already exists
-            its SID is returned instead of creating a duplicate.
+            Unique internal name. Used as the primary key — if a profile
+            with this name already exists its SID is returned instead of
+            creating a duplicate.
         display_name : str
-            Friendly name shown in Windows UI (e.g. ``"AppContainer Lernuebung"``).
+            Friendly name shown in Windows UI.
         description : str
-            Optional free-text description (e.g. ``"Testprofil zum Erlernen von AppContainer-Isolation"``).
+            Optional free-text description.
 
         Returns
         -------
@@ -260,11 +322,6 @@ class AppContainer:
     def delete_profile(profile_name: str) -> None:
         """Delete an AppContainer profile and its associated private storage.
 
-        Parameters
-        ----------
-        profile_name : str
-            Name of the profile to delete.
-
         Raises
         ------
         RuntimeError
@@ -285,10 +342,9 @@ class AppContainer:
         Returns
         -------
         List[Tuple[str, str]]
-            A list of ``(display_name, sid_string)`` tuples.
-            *display_name* is the human-readable moniker (falls back to the SID itself).
-            Returns an empty list if no profiles are found or the registry key
-            does not exist.
+            A list of ``(display_name, sid_string)`` tuples. *display_name*
+            is the human-readable moniker (falls back to the SID itself).
+            Returns an empty list if no profiles are found.
         """
         profiles = []
         try:
@@ -315,7 +371,7 @@ class AppContainer:
             pass
         return profiles
 
-    # -- Process launch ------------------------------------------------
+    # -- Process launch ---------------------------------------------------
 
     @staticmethod
     def _build_attribute_list(sec_cap: SECURITY_CAPABILITIES) -> c_void_p:
@@ -336,51 +392,126 @@ class AppContainer:
         return attr_list
 
     @staticmethod
-    def _start_process(command_line: str, working_dir: str, attr_list: c_void_p) -> int:
-        """Create a process with the given attribute list.  Returns PID."""
+    def _start_process(
+        command_line: str, working_dir: str, attr_list: c_void_p,
+        capture_output: bool = False, timeout_ms: int = None,
+    ):
+        """Create a process with the given attribute list.
+
+        Returns
+        -------
+        int
+            PID, if capture_output=False.
+        Tuple[int, int, str]
+            (pid, exit_code, output), if capture_output=True.
+        """
         startup_info = STARTUPINFOEXW()
         startup_info.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
         startup_info.lpAttributeList = attr_list
+
+        read_handle = wintypes.HANDLE()
+        write_handle = wintypes.HANDLE()
+        creation_flags = EXTENDED_STARTUPINFO_PRESENT
+
+        if capture_output:
+            sa = SECURITY_ATTRIBUTES()
+            sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
+            sa.bInheritHandle = True
+            sa.lpSecurityDescriptor = None
+
+            if not kernel32.CreatePipe(byref(read_handle), byref(write_handle), byref(sa), 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            # Read end must NOT be inherited, or ReadFile never sees EOF because
+            # an extra open handle to the write end would still exist.
+            kernel32.SetHandleInformation(read_handle, HANDLE_FLAG_INHERIT, 0)
+
+            startup_info.StartupInfo.dwFlags |= STARTF_USESTDHANDLES
+            startup_info.StartupInfo.hStdOutput = write_handle
+            startup_info.StartupInfo.hStdError = write_handle
+        else:
+            creation_flags |= CREATE_NEW_CONSOLE
 
         process_info = PROCESS_INFORMATION()
         cmdline_buf = ctypes.create_unicode_buffer(command_line)
         base = ctypes.cast(byref(startup_info), POINTER(STARTUPINFOW))
 
-        if not kernel32.CreateProcessW(
-            None, cmdline_buf, None, None, False,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_CONSOLE,
+        success = kernel32.CreateProcessW(
+            None, cmdline_buf, None, None,
+            capture_output,  # bInheritHandles: needed so the pipe is inherited
+            creation_flags,
             None, working_dir,
             base, byref(process_info),
-        ):
+        )
+
+        if capture_output:
+            # Close our own copy of the write end, or ReadFile never sees EOF.
+            kernel32.CloseHandle(write_handle)
+
+        if not success:
+            if capture_output:
+                kernel32.CloseHandle(read_handle)
+            kernel32.DeleteProcThreadAttributeList(attr_list)
             raise ctypes.WinError(ctypes.get_last_error())
+
+        output_bytes = b""
+        if capture_output:
+            buf = ctypes.create_string_buffer(4096)
+            bytes_read = wintypes.DWORD(0)
+            while kernel32.ReadFile(read_handle, buf, 4096, byref(bytes_read), None) and bytes_read.value > 0:
+                output_bytes += buf.raw[:bytes_read.value]
+            kernel32.CloseHandle(read_handle)
+
+        kernel32.WaitForSingleObject(
+            process_info.hProcess, timeout_ms if timeout_ms is not None else INFINITE
+        )
+
+        exit_code = wintypes.DWORD(0)
+        kernel32.GetExitCodeProcess(process_info.hProcess, byref(exit_code))
 
         pid = process_info.dwProcessId
         kernel32.CloseHandle(process_info.hProcess)
         kernel32.CloseHandle(process_info.hThread)
         kernel32.DeleteProcThreadAttributeList(attr_list)
+
+        if capture_output:
+            return pid, exit_code.value, output_bytes.decode("utf-8", errors="replace")
         return pid
 
     @staticmethod
-    def launch_in_appcontainer(profile_name: str, command_line: str, working_dir: str = r"C:\Windows\System32") -> int:
+    def launch_in_appcontainer(
+        profile_name: str, command_line: str,
+        working_dir: str = r"C:\Windows\System32",
+        capture_output: bool = False,
+        timeout_ms: int = None,
+    ):
         """Launch a process inside the AppContainer *without* capabilities.
 
         The child process runs with maximum isolation — no network, no
-        access to most of the file system except its own private storage.
+        access to most of the file system except its own private storage
+        and whatever has been granted via :meth:`add_acl`.
 
         Parameters
         ----------
         profile_name : str
             Name of the profile to run under (must already exist).
         command_line : str
-            Full command line to execute (e.g. ``\"C:\\Windows\\System32\\cmd.exe\"``).
+            Full command line to execute.
         working_dir : str
             Working directory for the new process.
-            Defaults to ``C:\\Windows\\System32``.
+        capture_output : bool
+            If True, no visible console window is opened; instead stdout/stderr
+            are captured via an anonymous pipe and this call blocks until the
+            process exits.
+        timeout_ms : int, optional
+            Only used when capture_output=True. None means wait indefinitely.
 
         Returns
         -------
         int
-            PID of the created process.
+            PID of the created process, if capture_output=False.
+        Tuple[int, int, str]
+            ``(pid, exit_code, output)``, if capture_output=True.
         """
         sid_ptr = c_void_p()
         userenv.DeriveAppContainerSidFromAppContainerName(profile_name, byref(sid_ptr))
@@ -392,10 +523,12 @@ class AppContainer:
         sec_cap.Reserved = 0
 
         attr_list = AppContainer._build_attribute_list(sec_cap)
-        pid = AppContainer._start_process(command_line, working_dir, attr_list)
+        result = AppContainer._start_process(
+            command_line, working_dir, attr_list, capture_output, timeout_ms
+        )
 
         advapi32.FreeSid(sid_ptr)
-        return pid
+        return result
 
     @staticmethod
     def launch_in_appcontainer_with_capability(
@@ -403,19 +536,13 @@ class AppContainer:
         command_line: str,
         capability_sids: List[str],
         working_dir: str = r"C:\Windows\System32",
-    ) -> int:
+        capture_output: bool = False,
+        timeout_ms: int = None,
+    ):
         """Launch a process inside the AppContainer with well-known capability SIDs.
 
         Capabilities selectively grant resources such as network access.
-        Common well-known capability SIDs::
-
-            internetClient              S-1-15-3-1
-            internetClientServer        S-1-15-3-2
-            privateNetworkClientServer  S-1-15-3-3
-            picturesLibrary             S-1-15-3-4
-            videosLibrary               S-1-15-3-5
-            musicLibrary                S-1-15-3-6
-            documentsLibrary            S-1-15-3-7
+        See module-level ``CAPABILITY_*`` constants for common well-known SIDs.
 
         Parameters
         ----------
@@ -424,15 +551,22 @@ class AppContainer:
         command_line : str
             Full command line to execute.
         capability_sids : List[str]
-            One or more SID strings (e.g. ``[\"S-1-15-3-1\"]`` for ``internetClient``).
+            One or more SID strings (e.g. ``[CAPABILITY_INTERNET_CLIENT]``).
         working_dir : str
             Working directory for the new process.
-            Defaults to ``C:\\Windows\\System32``.
+        capture_output : bool
+            If True, no visible console window is opened; instead stdout/stderr
+            are captured via an anonymous pipe and this call blocks until the
+            process exits.
+        timeout_ms : int, optional
+            Only used when capture_output=True. None means wait indefinitely.
 
         Returns
         -------
         int
-            PID of the created process.
+            PID of the created process, if capture_output=False.
+        Tuple[int, int, str]
+            ``(pid, exit_code, output)``, if capture_output=True.
         """
         container_sid = c_void_p()
         userenv.DeriveAppContainerSidFromAppContainerName(profile_name, byref(container_sid))
@@ -452,12 +586,14 @@ class AppContainer:
         sec_cap.Reserved = 0
 
         attr_list = AppContainer._build_attribute_list(sec_cap)
-        pid = AppContainer._start_process(command_line, working_dir, attr_list)
+        result = AppContainer._start_process(
+            command_line, working_dir, attr_list, capture_output, timeout_ms
+        )
 
         advapi32.FreeSid(container_sid)
         for p in cap_sid_ptrs:
             advapi32.FreeSid(p)
-        return pid
+        return result
 
     # -- ACL helpers (icacls) ------------------------------------------
 
@@ -467,23 +603,6 @@ class AppContainer:
 
         Low-level wrapper that returns a success flag instead of raising.
         See :meth:`add_acl` for the raising variant.
-
-        Parameters
-        ----------
-        path : str
-            File or directory path.
-        sid_string : str
-            SID in ``S-1-15-...`` form (prefixed with ``*`` automatically).
-        rights : str
-            Icacls rights code — ``"R"`` (read), ``"M"`` (modify), ``"F"`` (full control), etc.
-            Defaults to ``"M"``.  The flags ``(OI)(CI)`` (object/container inheritance)
-            are always added.
-
-        Returns
-        -------
-        Tuple[bool, str]
-            ``(ok, output)`` where *ok* is ``True`` on success and *output* is
-            ``stdout`` on success or ``stderr`` on failure.
         """
         cmd = ["icacls", path, "/grant", f"*{sid_string}:(OI)(CI){rights}"]
         result = subprocess.run(cmd, capture_output=True, text=True)
@@ -493,45 +612,14 @@ class AppContainer:
 
     @staticmethod
     def add_acl(path: str, sid_string: str, rights: str = "M") -> None:
-        """Grant *sid_string* access to *path* via icacls.  Raises on failure.
-
-        See :meth:`grant_via_icacls` for a non-raising variant.
-
-        Parameters
-        ----------
-        path : str
-            File or directory path.
-        sid_string : str
-            SID in ``S-1-15-...`` form.
-        rights : str
-            Icacls rights code — ``"R"`` (read), ``"M"`` (modify), ``"F"`` (full control), etc.
-            Defaults to ``"M"``.
-
-        Raises
-        ------
-        RuntimeError
-            If the icacls command fails.
-        """
+        """Grant *sid_string* access to *path* via icacls. Raises on failure."""
         ok, output = AppContainer.grant_via_icacls(path, sid_string, rights)
         if not ok:
             raise RuntimeError(f"icacls grant failed: {output}")
 
     @staticmethod
     def remove_acl(path: str, sid_string: str) -> None:
-        """Remove all ACE entries for *sid_string* from *path* via icacls.
-
-        Parameters
-        ----------
-        path : str
-            File or directory path.
-        sid_string : str
-            SID in ``S-1-15-...`` form.
-
-        Raises
-        ------
-        RuntimeError
-            If the icacls command fails.
-        """
+        """Remove all ACE entries for *sid_string* from *path* via icacls."""
         result = subprocess.run(
             ["icacls", path, "/remove:g", f"*{sid_string}"],
             capture_output=True, text=True,
@@ -544,20 +632,13 @@ class AppContainer:
         """Check whether *sid_string* still has a DACL entry on *path*.
 
         Inspects the raw Windows ACL via ``GetNamedSecurityInfoW`` /
-        ``GetAce`` — no pywin32 dependency.  Only considers
+        ``GetAce`` — no pywin32 dependency. Only considers
         ``ACCESS_ALLOWED`` entries.
-
-        Parameters
-        ----------
-        path : str
-            File or directory path.
-        sid_string : str
-            SID in ``S-1-15-...`` form.
 
         Returns
         -------
         bool
-            ``True`` if at least one access-allowed ACE for the SID exists on *path*.
+            True if at least one access-allowed ACE for the SID exists on *path*.
         """
         target_sid = AppContainer._resolve_psid(sid_string)
         owner = c_void_p()
@@ -591,8 +672,8 @@ class AppContainer:
                     continue
                 # SidStart ist nur ein Platzhalter fuer den Beginn der SID-Bytes,
                 # die direkt im Speicher hinter dem Feld folgen (Win32-ACE-Layout-Trick).
-                # WICHTIG: ace_body.SidStart als DWORD gelesen ist ein reiner Python-int,
-                # kein ctypes-Objekt - byref() darauf schlaegt fehl ("not an int").
+                # WICHTIG: als DWORD gelesen ist SidStart ein reiner Python-int,
+                # kein ctypes-Objekt - byref() darauf wuerde fehlschlagen.
                 # Stattdessen die Adresse ueber den bekannten Feld-Offset berechnen.
                 sid_offset = ACCESS_ALLOWED_ACE.SidStart.offset
                 ace_sid = c_void_p(ace_ptr.value + sid_offset)
@@ -607,41 +688,11 @@ class AppContainer:
     # -- Network / loopback management ----------------------------------
 
     @staticmethod
-    def _resolve_profile_sid(profile_name: str) -> str:
-        """Resolve a profile name to its SID string using the Win32 API.
-
-        Raises
-        ------
-        RuntimeError
-            If the profile does not exist. Note: since
-            ``DeriveAppContainerSidFromAppContainerName`` has ``restype=HRESULT``,
-            ctypes raises ``OSError`` automatically on failure *before* any
-            Python-level return-value check could run - so we must catch
-            that exception rather than compare a return value.
-        """
-        sid_ptr = c_void_p()
-        try:
-            userenv.DeriveAppContainerSidFromAppContainerName(profile_name, byref(sid_ptr))
-        except OSError as e:
-            raise RuntimeError(
-                f"Profile '{profile_name}' not found ({e}). "
-                "Create it first with create_or_get_profile()."
-            ) from e
-        sid_string = AppContainer.sid_to_string(sid_ptr)
-        advapi32.FreeSid(sid_ptr)
-        return sid_string
-
-    @staticmethod
     def add_loopback_exempt(profile_name: str) -> None:
         """Add the AppContainer profile to the loopback exemption list.
 
-        Allows the container to access ``localhost`` (127.0.0.1, ``::1``)
-        even when running with network capabilities.
-
-        Parameters
-        ----------
-        profile_name : str
-            Name of an existing AppContainer profile.
+        Allows the container to access localhost (127.0.0.1, ::1) even
+        when running with network capabilities.
 
         Raises
         ------
@@ -658,18 +709,7 @@ class AppContainer:
 
     @staticmethod
     def remove_loopback_exempt(profile_name: str) -> None:
-        """Remove the AppContainer profile from the loopback exemption list.
-
-        Parameters
-        ----------
-        profile_name : str
-            Name of an existing AppContainer profile.
-
-        Raises
-        ------
-        RuntimeError
-            If ``CheckNetIsolation.exe`` returns a non-zero exit code.
-        """
+        """Remove the AppContainer profile from the loopback exemption list."""
         sid = AppContainer._resolve_profile_sid(profile_name)
         result = subprocess.run(
             ["CheckNetIsolation.exe", "LoopbackExempt", "-d", f"-p={sid}"],
@@ -684,16 +724,6 @@ class AppContainer:
 
         Parses the output of ``CheckNetIsolation.exe LoopbackExempt -s``
         and looks for the profile's SID.
-
-        Parameters
-        ----------
-        profile_name : str
-            Name of an existing AppContainer profile.
-
-        Returns
-        -------
-        bool
-            ``True`` if the profile is currently in the loopback exemption list.
         """
         sid = AppContainer._resolve_profile_sid(profile_name)
         result = subprocess.run(
