@@ -745,6 +745,41 @@ class AppContainer:
             raise RuntimeError(f"icacls grant failed: {output}")
 
     @staticmethod
+    def replace_acl(path: str, sid_string: str, rights: str = "M",
+                    inherit: str = "(OI)(CI)") -> None:
+        """Replace *sid_string*'s explicit granted entries on *path* by *rights*.
+
+        Unlike :meth:`add_acl` (``/grant``, which adds next to whatever is
+        already there), this uses ``/grant:r``: the old explicit grant is
+        swapped for the new one. Changing Modify to Read therefore really
+        lowers the access instead of leaving both entries in place, where the
+        higher one would keep winning.
+
+        Inherited entries and deny entries are not touched.
+
+        Parameters
+        ----------
+        rights : str
+            icacls simple right: ``R`` read, ``M`` modify, ``F`` full control.
+        inherit : str
+            icacls inheritance spec such as ``"(OI)(CI)"``, or ``""`` for an
+            entry that applies to the object itself only. Pass the existing
+            entry's own spec to change *what* is allowed without changing
+            *where* it applies.
+
+        Raises
+        ------
+        RuntimeError
+            If icacls fails.
+        """
+        result = subprocess.run(
+            ["icacls", path, "/grant:r", f"*{sid_string}:{inherit}{rights}"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"icacls replace failed: {result.stderr or result.stdout}")
+
+    @staticmethod
     def remove_acl(path: str, sid_string: str) -> None:
         """Remove all ACE entries for *sid_string* from *path* via icacls."""
         result = subprocess.run(

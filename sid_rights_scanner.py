@@ -73,6 +73,71 @@ def get_sid_display_name(sid) -> str:
         return win32security.ConvertSidToStringSid(sid)
 
 
+def check_path_detailed(path: str, target_sid) -> list[tuple[str, bool, int]]:
+    """Like :func:`check_path`, but also reports each ACE's inheritance state.
+
+    An ACE carries the ``INHERITED_ACE`` flag when it was not set on this
+    object itself but propagated down from a parent. That distinction is what
+    makes a scan readable: one grant on a folder makes *every* file and
+    subfolder below it carry an inherited copy of the same ACE, so listing all
+    of them buries the single place where the right was actually granted.
+
+    The raw ACE flags are returned too, because "explicit" alone is not
+    enough: a right that was once set recursively on every folder is explicit
+    everywhere, yet adds nothing over the parent that already passes it down.
+    Telling those apart needs the OBJECT_INHERIT / CONTAINER_INHERIT /
+    NO_PROPAGATE_INHERIT bits.
+
+    Returns
+    -------
+    list[tuple[str, bool, int]]
+        ``(description, inherited, ace_flags)`` per matching ACE; ``inherited``
+        is ``False`` for an explicit entry set on *path* itself.
+    """
+    return inspect_path(path, target_sid)[0]
+
+
+# SECURITY_DESCRIPTOR_CONTROL bit: the DACL does NOT inherit from its parent.
+SE_DACL_PROTECTED = 0x1000
+
+
+def inspect_path(path: str, target_sid) -> tuple[list[tuple[str, bool, int]], bool]:
+    """Read *path*'s DACL once; return ``(hits, protected)``.
+
+    *hits* is what :func:`check_path_detailed` returns. *protected* is True
+    when the object blocks inheritance from its parent - then an explicit
+    entry on it is the only source of that right for its whole subtree, and
+    must never be mistaken for a redundant copy of something above it.
+    """
+    results = []
+    protected = False
+    try:
+        sd = win32security.GetFileSecurity(
+            path, win32security.DACL_SECURITY_INFORMATION
+        )
+        protected = bool(sd.GetSecurityDescriptorControl()[0] & SE_DACL_PROTECTED)
+        dacl = sd.GetSecurityDescriptorDacl()
+        if dacl is None:
+            return results, protected
+
+        for i in range(dacl.GetAceCount()):
+            ace = dacl.GetAce(i)
+            (ace_type, ace_flags), mask, sid = ace
+            if sid != target_sid:
+                continue
+
+            ace_type_label = (
+                "ERLAUBT" if ace_type == win32security.ACCESS_ALLOWED_ACE_TYPE
+                else "VERWEIGERT" if ace_type == win32security.ACCESS_DENIED_ACE_TYPE
+                else f"Typ {ace_type}"
+            )
+            inherited = bool(ace_flags & win32security.INHERITED_ACE)
+            results.append((f"{ace_type_label}: {describe_mask(mask)}", inherited, ace_flags))
+    except Exception:
+        pass
+    return results, protected
+
+
 def check_path(path: str, target_sid) -> list[str]:
     """Check a single file/directory DACL for entries matching *target_sid*.
 
@@ -86,33 +151,11 @@ def check_path(path: str, target_sid) -> list[str]:
     Returns
     -------
     list[str]
-        Human-readable ACE descriptions (empty if no match).
+        Human-readable ACE descriptions (empty if no match), explicit and
+        inherited alike - see :func:`check_path_detailed` to tell them apart.
         Each entry looks like ``"ERLAUBT: Read, Write"``.
     """
-    results = []
-    try:
-        sd = win32security.GetFileSecurity(
-            path, win32security.DACL_SECURITY_INFORMATION
-        )
-        dacl = sd.GetSecurityDescriptorDacl()
-        if dacl is None:
-            return results
-
-        for i in range(dacl.GetAceCount()):
-            ace = dacl.GetAce(i)
-            (ace_type, _ace_flags), mask, sid = ace
-            if sid != target_sid:
-                continue
-
-            ace_type_label = (
-                "ERLAUBT" if ace_type == win32security.ACCESS_ALLOWED_ACE_TYPE
-                else "VERWEIGERT" if ace_type == win32security.ACCESS_DENIED_ACE_TYPE
-                else f"Typ {ace_type}"
-            )
-            results.append(f"{ace_type_label}: {describe_mask(mask)}")
-    except Exception:
-        pass
-    return results
+    return [text for text, _inherited, _flags in check_path_detailed(path, target_sid)]
 
 
 def scan(root: str, sid_string: str, max_depth: int | None = None, only_hits: bool = True):
