@@ -1,11 +1,18 @@
 [project]
 name = "appcontainer"
 version = "0.1.0"
-description = "AppContainer learning exercise with Qt GUI"
+description = "Create Windows AppContainer profiles, run processes inside them, and inspect their permissions"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
     "pyqt5",
     "pywin32>=312",
+]
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6",
 ]
 
 [tool.uv]

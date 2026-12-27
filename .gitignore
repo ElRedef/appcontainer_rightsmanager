@@ -8,3 +8,9 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Editors and OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
