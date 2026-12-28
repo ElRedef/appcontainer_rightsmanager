@@ -30,8 +30,8 @@ copied into other projects as-is. The rest builds on it.
 ## Install
 
 ```powershell
-git clone https://github.com/ElRedef/Appcontainer.git
-cd Appcontainer
+git clone https://github.com/ElRedef/appcontainer_rightsmanager.git
+cd appcontainer_rightsmanager
 uv sync
 ```
 
