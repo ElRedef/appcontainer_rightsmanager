@@ -35,6 +35,13 @@ cd appcontainer_rightsmanager
 uv sync
 ```
 
+## Download
+
+A prebuilt `AppContainerProperties.exe` is attached to the
+[latest release](https://github.com/ElRedef/appcontainer_rightsmanager/releases/latest).
+It needs no Python installation. The exe is unsigned, so Windows SmartScreen
+will warn on first launch: choose "More information" then "Run anyway".
+
 ## Build a standalone exe
 
 The GUI can be packaged into a single `AppContainerProperties.exe` that runs
