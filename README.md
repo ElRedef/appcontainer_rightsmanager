@@ -24,23 +24,27 @@ copied into other projects as-is. The rest builds on it.
 ## Requirements
 
 - Windows 10 or 11 (the AppContainer API exists since Windows 8)
-- Python 3.10+
-- [uv](https://docs.astral.sh/uv/) - or plain `pip install pyqt5 pywin32`
+- For the source install: Python 3.10+ and
+  [uv](https://docs.astral.sh/uv/) - or plain `pip install pyqt5 pywin32`
 
 ## Install
+
+### Option 1: download the exe
+
+Grab `AppContainerProperties.exe` from the
+[latest release](https://github.com/ElRedef/appcontainer_rightsmanager/releases/latest)
+and run it. No Python installation needed.
+
+The exe is unsigned, so Windows SmartScreen will warn on first launch: choose
+"More information" then "Run anyway".
+
+### Option 2: from source
 
 ```powershell
 git clone https://github.com/ElRedef/appcontainer_rightsmanager.git
 cd appcontainer_rightsmanager
 uv sync
 ```
-
-## Download
-
-A prebuilt `AppContainerProperties.exe` is attached to the
-[latest release](https://github.com/ElRedef/appcontainer_rightsmanager/releases/latest).
-It needs no Python installation. The exe is unsigned, so Windows SmartScreen
-will warn on first launch: choose "More information" then "Run anyway".
 
 ## Build a standalone exe
 
