@@ -1,0 +1,8 @@
+# Normalise line endings in the repository; check out with LF everywhere.
+* text=auto eol=lf
+
+# Binary files - never touch these.
+*.png binary
+*.jpg binary
+*.ico binary
+*.exe binary

@@ -1,4 +1,8 @@
-# AppContainer Tools
+# AppContainer Rights Manager
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](#requirements)
 
 Create Windows AppContainer profiles, run processes inside them, and inspect
 where a profile has been granted file-system or registry permissions.
@@ -7,6 +11,8 @@ An AppContainer is the sandbox Windows uses for UWP apps: a process running in
 one has its own SID, no network access unless you hand it a capability, and no
 file-system access beyond its private storage and whatever you explicitly
 grant. These tools make that visible and editable.
+
+![AppContainer Rights Manager](docs/screenshot.png)
 
 ## What's in here
 

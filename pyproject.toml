@@ -1,5 +1,5 @@
 [project]
-name = "appcontainer"
+name = "appcontainer-rightsmanager"
 version = "0.1.0"
 description = "Create Windows AppContainer profiles, run processes inside them, and inspect their permissions"
 readme = "README.md"
@@ -9,6 +9,12 @@ dependencies = [
     "pyqt5",
     "pywin32>=312",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ElRedef/appcontainer_rightsmanager"
+Repository = "https://github.com/ElRedef/appcontainer_rightsmanager"
+Issues = "https://github.com/ElRedef/appcontainer_rightsmanager/issues"
+Changelog = "https://github.com/ElRedef/appcontainer_rightsmanager/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [
